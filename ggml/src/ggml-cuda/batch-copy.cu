@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <climits>
+#include <cstdlib>
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 struct ggml_cuda_batch_copy_descriptor {
@@ -77,8 +78,13 @@ struct ggml_cuda_batch_copy_mapping {
 
     ~ggml_cuda_batch_copy_mapping() {
         if (host) {
-            // Release only the registration acquired by this object.
-            CUDA_CHECK(cudaHostUnregister(host));
+            // Release only the registration acquired by this object. The copy has already completed,
+            // so a failed cleanup must not abort the process.
+            const cudaError_t err = cudaHostUnregister(host);
+            if (err != cudaSuccess) {
+                (void) cudaGetLastError();
+                GGML_LOG_WARN("%s: failed to unregister pinned memory: %s\n", __func__, cudaGetErrorString(err));
+            }
         }
     }
 };
@@ -97,6 +103,14 @@ static bool ggml_cuda_copy_tensor_n(int device, cudaMemcpyKind direction,
     GGML_UNUSED(n_tensors);
     return false;
 #else
+    // Opt out of host registration (e.g. WSL2, where cudaHostUnregister may fail); callers fall back to per-tensor copies.
+    static const bool no_batch_copy = [] {
+        const char * e = getenv("GGML_CUDA_NO_BATCH_COPY");
+        return e != nullptr && e[0] != '\0' && e[0] != '0';
+    }();
+    if (no_batch_copy) {
+        return false;
+    }
     const bool to_host = direction == cudaMemcpyDeviceToHost;
     // Provisional dispatch values based on experiments.
     constexpr size_t min_batch_reads = 128;
